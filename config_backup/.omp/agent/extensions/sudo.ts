@@ -1,218 +1,108 @@
-/**
- * run_as_sudo — execute a system command as root via pkexec.
- *
- * Security model: pkexec cannot receive a password from its caller. It routes
- * authentication to a polkit agent that talks directly to the setuid
- * polkit-agent-helper-1 -> PAM. The password therefore NEVER passes through the
- * omp process or the LLM context. This extension only supplies the *prompt
- * surface*: a dedicated kitty terminal window running `pkttyagent`, registered
- * as the session's polkit agent. The model provides the command; the human
- * types the password in that separate window.
- */
+/** OMP sends commands, never credentials. Tern owns the prompt's separate PTY. */
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { spawn, type ChildProcess } from "node:child_process";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const DEFAULT_TIMEOUT_SEC = 120;
-const AGENT_READY_MS = 600;
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "../tern-auth");
+const bin = join(root, "bin");
+const askpass = join(root, "askpass");
+const defaultTimeout = 120;
+
+function error(text: string) {
+  return { content: [{ type: "text" as const, text }], isError: true };
+}
+
+function quote(arg: string) {
+  return "'" + arg.replaceAll("'", "'\\''") + "'";
+}
 
 export default function sudoExtension(pi: ExtensionAPI) {
   const z = pi.zod;
-  const log = pi.logger;
-
-  // Lazily-spawned polkit prompt window (kitty + pkttyagent). Reused across
-  // calls; pkttyagent self-exits when the omp process it tracks dies, and we
-  // also kill it on session shutdown.
-  let agent: ChildProcess | null = null;
-  let agentReady: Promise<void> | null = null;
-
-  /** Ensure a kitty window running pkttyagent is registered for our process. */
-  function ensureAgent(): Promise<void> {
-    if (agent && !agent.killed && agent.exitCode === null) {
-      return agentReady ?? Promise.resolve();
-    }
-    // pkttyagent --process <omp pid> registers a polkit agent whose subject is
-    // this process's session, so pkexec children of omp route their auth here.
-    // Run pkttyagent directly under kitty (no shell) — the title tells the user
-    // what the window is for.
-    const child = spawn(
-      "kitty",
-      ["--title", "omp sudo — password prompt", "pkttyagent", "--process", String(process.pid)],
-      { stdio: "ignore", detached: false },
-    );
-    child.on("error", (err) => {
-      log?.error?.(`run_as_sudo: failed to spawn prompt window: ${String(err)}`);
-      if (agent === child) {
-        agent = null;
-        agentReady = null;
-      }
+  // OMP refreshes the shell environment after session_start. Its noninteractive
+  // overlay forces SSH_ASKPASS=false per call, so bin/ssh restores it at exec.
+  pi.on("session_start", () => {
+    if (!process.env.TERN_PANE || !process.env.TERN_EXE) return;
+    const paths = process.env.PATH?.split(":") ?? [];
+    if (!paths.includes(bin)) process.env.PATH = [bin, ...paths].join(":");
+    Object.assign(process.env, {
+      SUDO_ASKPASS: askpass, SSH_ASKPASS: askpass, SSH_ASKPASS_REQUIRE: "force", GIT_ASKPASS: askpass,
     });
-    child.on("exit", () => {
-      if (agent === child) {
-        agent = null;
-        agentReady = null;
-      }
-    });
-    agent = child;
-    const { promise, resolve } = Promise.withResolvers<void>();
-    setTimeout(resolve, AGENT_READY_MS);
-    agentReady = promise;
-    return promise;
-  }
-
-  function killAgent(): void {
-    if (agent && agent.exitCode === null) {
-      try {
-        agent.kill("SIGTERM");
-      } catch {
-        /* ignore */
-      }
-    }
-    agent = null;
-    agentReady = null;
-  }
-
-  pi.on("session_shutdown", () => killAgent());
-
-  pi.registerTool({
-    name: "run_as_sudo",
-    label: "Run as sudo",
-    description:
-      "Run a system command as root via pkexec. The password is entered by the " +
-      "human in a separate prompt window and is never exposed to you. Provide " +
-      "either `argv` (executed directly, no shell — preferred, injection-safe) " +
-      "or `shellCommand` (run via `sh -c`). Returns the command's stdout, " +
-      "stderr, and exit code.",
-    loadMode: "essential",
-    approval: "exec",
-    parameters: z.object({
-      argv: z
-        .array(z.string())
-        .optional()
-        .describe(
-          "Program and arguments, run directly without a shell. First element is the program. Mutually exclusive with shellCommand.",
-        ),
-      shellCommand: z
-        .string()
-        .optional()
-        .describe(
-          "A shell command string run via `sh -c` as root. Use only when you need pipes/redirection. Mutually exclusive with argv.",
-        ),
-      cwd: z
-        .string()
-        .optional()
-        .describe("Working directory for the command (defaults to the session cwd)."),
-      timeoutSec: z
-        .number()
-        .optional()
-        .describe(`Timeout in seconds before the command is killed (default ${DEFAULT_TIMEOUT_SEC}).`),
-      reason: z
-        .string()
-        .optional()
-        .describe("Short human-readable reason for the elevation, shown in logs."),
-    }),
-    async execute(_toolCallId, params, signal, onUpdate, ctx) {
-      const hasArgv = Array.isArray(params.argv) && params.argv.length > 0;
-      const hasShell = typeof params.shellCommand === "string" && params.shellCommand.length > 0;
-      if (hasArgv === hasShell) {
-        return errorResult("Provide exactly one of `argv` (non-empty) or `shellCommand`.");
-      }
-      if (!process.env.WAYLAND_DISPLAY && !process.env.DISPLAY) {
-        return errorResult(
-          "No graphical display (WAYLAND_DISPLAY/DISPLAY) available to show the " +
-            "password prompt window. run_as_sudo requires an interactive desktop session.",
-        );
-      }
-
-      const timeoutSec =
-        typeof params.timeoutSec === "number" && params.timeoutSec > 0
-          ? params.timeoutSec
-          : DEFAULT_TIMEOUT_SEC;
-      const cwd = params.cwd || ctx?.cwd || pi.cwd;
-
-      // pkexec argv. --disable-internal-agent forces auth to route to our
-      // external pkttyagent window rather than pkexec grabbing a tty.
-      // --keep-cwd preserves the working directory for the elevated command.
-      const target = hasArgv
-        ? (params.argv as string[])
-        : ["sh", "-c", params.shellCommand as string];
-      const pkexecArgs = ["--disable-internal-agent", "--keep-cwd", ...target];
-
-      if (params.reason) log?.info?.(`run_as_sudo: ${params.reason}`);
-
-      await ensureAgent();
-      onUpdate?.({
-        content: [
-          { type: "text", text: "Waiting for password in the 'omp sudo' prompt window…" },
-        ],
-      });
-
-      // Combine the incoming abort signal with a timeout.
-      const ac = new AbortController();
-      const onAbort = () => ac.abort();
-      if (signal) {
-        if (signal.aborted) ac.abort();
-        else signal.addEventListener("abort", onAbort, { once: true });
-      }
-      const timer = setTimeout(() => ac.abort(), timeoutSec * 1000);
-      const start = Date.now();
-
-      let result: { stdout: string; stderr: string; code: number | null; killed: boolean };
-      try {
-        result = await pi.exec("pkexec", pkexecArgs, { signal: ac.signal, cwd });
-      } catch (err) {
-        return errorResult(`Failed to launch pkexec: ${String(err)}`);
-      } finally {
-        clearTimeout(timer);
-        if (signal) signal.removeEventListener("abort", onAbort);
-      }
-
-      const durationMs = Date.now() - start;
-      const details = {
-        argv: hasArgv ? params.argv : undefined,
-        shellCommand: hasShell ? params.shellCommand : undefined,
-        cwd,
-        exitCode: result.code,
-        durationMs,
-      };
-
-      if (result.killed) {
-        const why = signal?.aborted ? "cancelled" : `timed out after ${timeoutSec}s`;
-        return {
-          content: [{ type: "text", text: `Command ${why}.` }],
-          details: { ...details, outcome: why },
-          isError: true,
-        };
-      }
-
-      // pkexec exits 126 (not authorized) / 127 (dismissed or auth failed)
-      // WITHOUT running the target. Detect that vs. the command's own failure.
-      const authFailed =
-        (result.code === 126 || result.code === 127) &&
-        /not authorized|dismiss|authentication|no authentication agent/i.test(result.stderr);
-      if (authFailed) {
-        return {
-          content: [
-            { type: "text", text: `Authentication failed or was cancelled.\n${result.stderr.trim()}` },
-          ],
-          details: { ...details, outcome: "auth_failed" },
-          isError: true,
-        };
-      }
-
-      const parts: string[] = [];
-      if (result.stdout) parts.push(result.stdout.replace(/\n$/, ""));
-      if (result.stderr) parts.push(`[stderr]\n${result.stderr.replace(/\n$/, "")}`);
-      parts.push(`[exit ${result.code}]`);
-
-      return {
-        content: [{ type: "text", text: parts.join("\n") }],
-        details: { ...details, outcome: result.code === 0 ? "ok" : "nonzero_exit" },
-        isError: result.code !== 0,
-      };
-    },
   });
-}
 
-function errorResult(message: string) {
-  return { content: [{ type: "text" as const, text: message }], isError: true };
+  for (const elevated of [true, false]) {
+    const host = z.string().describe("OpenSSH alias or [user@]host. Use SSH config for keys and jump hosts.");
+    pi.registerTool({
+      name: elevated ? "run_as_sudo" : "run_over_ssh",
+      label: elevated ? "Run as sudo" : "Run over SSH",
+      description: (elevated
+        ? "Run as root locally, or on an SSH host with host set. The human authorizes the command in Tern."
+        : "Run an unprivileged command on an SSH host. For root commands use run_as_sudo with host.") +
+        " SSH, sudo and Git credentials go through a private Tern prompt. Remote commands need Linux, /usr/bin/python3 (3.9+) and two SSH session channels. Never supply or request passwords in chat or arguments. Provide argv (preferred) or shellCommand. Returns stdout, stderr and exit code.",
+      loadMode: "essential",
+      approval: "exec",
+      parameters: z.object({
+        argv: z.array(z.string()).optional().describe("Program and literal arguments. Mutually exclusive with shellCommand."),
+        shellCommand: z.string().optional().describe("Run with sh -c for pipelines or redirection, instead of argv."),
+        host: elevated ? host.optional() : host,
+        port: z.number().optional().describe("SSH port (defaults to SSH config)."),
+        cwd: z.string().optional().describe("Working directory on the target. Defaults to session cwd locally or the SSH login directory remotely."),
+        timeoutSec: z.number().optional().describe("Deadline including authentication, in seconds (default 120)."),
+        reason: z.string().optional().describe("Short reason to show the user in Tern."),
+      }),
+      async execute(_id, params, signal, onUpdate, ctx) {
+        const { argv, shellCommand, host, port, reason } = params;
+        if (!!argv === (shellCommand != null) || (argv && !argv[0]) || (shellCommand != null && !shellCommand.trim())) {
+          return error("Provide exactly one non-empty argv or shellCommand.");
+        }
+        if ((!elevated && !host) || (host != null && !/^(?:[\w.][\w.+-]*@)?[\w:][\w.:%-]*$/.test(host))) {
+          return error("Specify an SSH alias or [user@]host, without options.");
+        }
+        if (port != null && (!host || !Number.isInteger(port) || port < 1 || port > 65535)) {
+          return error("port requires a host and must be an integer from 1 to 65535.");
+        }
+        if (!process.env.TERN_PANE || !process.env.TERN_EXE) return error("Open OMP in a Tern session pane to use private authentication.");
+        const timeoutSec = params.timeoutSec ?? defaultTimeout;
+        if (!(timeoutSec > 0 && timeoutSec <= 2147483)) return error("Invalid command timeout.");
+        const target = argv ?? ["sh", "-c", shellCommand!];
+        if ([...target, params.cwd, reason].some(v => v?.includes("\0"))) return error("NUL is not allowed in command arguments.");
+        const localCwd = ctx.cwd || pi.cwd;
+        const cwd = params.cwd || (host ? undefined : localCwd);
+        let command: string, args: string[];
+        if (host) {
+          // OpenSSH concatenates command arguments before the login shell parses them.
+          const remote = elevated ? ["sudo", "--", ...target] : target;
+          const line = (cwd ? `CDPATH= cd -- ${quote(cwd)} && ` : "") + "exec " + remote.map(quote).join(" ");
+          command = join(bin, "ssh");
+          args = ["-T", ...(port ? ["-p", String(port)] : []), "--", host, line];
+        } else {
+          command = join(bin, "sudo");
+          args = ["--", ...target];
+        }
+        const start = Date.now();
+        if (signal?.aborted) return error("Command cancelled.");
+        onUpdate?.({ content: [{ type: "text", text: `Check Tern for authorization prompts${host ? ` for ${host}` : ""}.` }] });
+        try {
+          // pi.exec owns process-tree cancellation. The reason is per invocation,
+          // not a mutable process-wide value shared by concurrent tool calls.
+          const result = await pi.exec("/usr/bin/env", [`OMP_AUTH_REASON=${reason ?? ""}`, command, ...args], {
+            cwd: host ? localCwd : cwd, signal, timeout: Math.ceil(timeoutSec * 1000),
+          });
+          const details = { argv, shellCommand, host, port, cwd, exitCode: result.code, durationMs: Date.now() - start };
+          if (result.killed) {
+            const outcome = signal?.aborted ? "cancelled" : `timed out after ${timeoutSec}s`;
+            return { ...error(`Command ${outcome}.`), details: { ...details, outcome } };
+          }
+          const parts: string[] = [];
+          if (result.stdout) parts.push(result.stdout.replace(/\n$/, ""));
+          if (result.stderr) parts.push(`[stderr]\n${result.stderr.replace(/\n$/, "")}`);
+          parts.push(`[exit ${result.code}]`);
+          const denied = /authorization cancelled|no password was provided|permission denied \(.*(password|publickey)|host key verification failed/i;
+          const outcome = result.code === 0 ? "ok" : denied.test(result.stderr) ? "auth_failed" : "nonzero_exit";
+          return { content: [{ type: "text" as const, text: parts.join("\n") }], details: { ...details, outcome }, isError: result.code !== 0 };
+        } catch (err) {
+          return error(`Cannot launch ${host ? "SSH" : "sudo"}: ${String(err)}`);
+        }
+      },
+    });
+  }
 }

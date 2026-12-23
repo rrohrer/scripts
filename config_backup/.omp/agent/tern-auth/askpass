@@ -1,0 +1,75 @@
+#!/usr/bin/python3 -I
+"""Used on both ends. Only a real authentication program can receive a response."""
+
+import os
+from pathlib import Path
+import re
+import resource
+import shlex
+import stat
+import sys
+
+ROOT = Path(__file__).resolve().parent
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT))
+from bridge import ask
+
+
+def caller(pid):
+    proc = Path(f"/proc/{pid}")
+    status = (proc / "status").read_text().splitlines()
+    uid = next(line.split()[2] for line in status if line.startswith("Uid:"))
+    # setuid sudo's /proc/exe is not accessible to its unprivileged askpass child.
+    if uid == "0" and status[0].split()[-1] in ("sudo", "sudoedit"):
+        return "sudo"
+    exe = os.path.realpath(os.readlink(proc / "exe"))
+    if exe in ("/usr/bin/ssh", "/usr/bin/ssh-add", "/usr/bin/ssh-keygen", "/usr/bin/ssh-agent"):
+        return "ssh"
+    # Never answer `git credential fill`: it prints the result to its caller.
+    if exe in ("/usr/lib/git-core/git-remote-http", "/usr/libexec/git-core/git-remote-http"):
+        return "git"
+    sys.exit("Unsupported credential consumer.")
+
+
+def main():
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    args = sys.argv[1:]
+    if Path(sys.argv[0]).name == "sudo":
+        if args in (["-V"], ["--version"], ["--help"], ["-h"], ["-k"], ["-K"]):
+            os.execv("/usr/bin/sudo", ["sudo", *args])
+        # Explicit approval also covers NOPASSWD and existing sudo timestamps.
+        command = shlex.join(["sudo", *args])
+        if ask(dict(kind="approve", command=command, cwd=os.getcwd())) != b"yes":
+            sys.exit("Tern authorization cancelled.")
+        os.environ["SUDO_ASKPASS"] = str(ROOT / "askpass")
+        # An approval is for this command. Never reuse or create a timestamp.
+        os.execv("/usr/bin/sudo", ["sudo", "-A", "-k", *args])
+
+    if len(args) != 1:
+        sys.exit("Expected a single askpass challenge.")
+    pid = os.getppid()
+    kind = caller(pid)
+    hint = os.getenv("SSH_ASKPASS_PROMPT") if kind == "ssh" else None
+    if hint != "none" and not stat.S_ISFIFO(os.fstat(1).st_mode):
+        sys.exit("Credential responses require an askpass pipe.")
+    prompt = args[0].strip()
+    req = {"kind": kind, "prompt": prompt}
+    if kind == "sudo":
+        args = Path(f"/proc/{pid}/cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+        req.update(command=shlex.join([os.fsdecode(arg) for arg in args]), cwd=os.getcwd())
+    elif hint == "none":
+        req["kind"] = "notice"
+    elif hint == "confirm" or (kind == "ssh" and re.search(r"\(yes/no(?:/\[fingerprint\])?\)\?", prompt)):
+        req["kind"] = "confirm"
+    with os.fdopen(os.pidfd_open(pid), "rb", buffering=0) as parent:
+        answer = ask(req, watch=[parent])
+    if not answer or os.getppid() != pid:
+        sys.exit(1)
+    os.write(1, answer + b"\n")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, KeyboardInterrupt):
+        sys.exit("Tern authorization unavailable or cancelled.")

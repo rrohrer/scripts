@@ -1,0 +1,7 @@
+schema = 1
+id = "omp-auth"
+name = "OMP Credentials"
+version = "1.0.0"
+description = "Private, single-use authorization surfaces for OMP commands on this host."
+icon = "shield"
+host = "host.luau"

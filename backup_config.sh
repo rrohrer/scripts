@@ -47,6 +47,18 @@ cp ~/.omp/agent/config.yml "$SCRIPT_DIR"/config_backup/.omp/agent/config.yml
 cp ~/.omp/agent/models.yml "$SCRIPT_DIR"/config_backup/.omp/agent/models.yml
 cp -r ~/.omp/agent/extensions/. "$SCRIPT_DIR"/config_backup/.omp/agent/extensions/
 
+# The sudo extension loads this sibling plugin. Keep only source and launcher
+# links, never the machine-specific venv, caches or credential state.
+if [ -d "$HOME/.omp/agent/tern-auth" ]; then
+    auth_backup="$SCRIPT_DIR/config_backup/.omp/agent/tern-auth"
+    (
+        cd "$HOME/.omp/agent/tern-auth" &&
+        mkdir -p "$auth_backup/bin" &&
+        cp -P plugin.toml host.luau requirements.txt askpass bridge.py prompt.py remote.py "$auth_backup/" &&
+        cp -P bin/ssh bin/ssh-add bin/ssh-keygen bin/scp bin/sftp bin/sudo "$auth_backup/bin/"
+    ) || exit 1
+fi
+
 cp ~/.zshrc "$SCRIPT_DIR"/config_backup/.zshrc
 
 mkdir -p "$SCRIPT_DIR"/config_backup/.pi/agent/extensions

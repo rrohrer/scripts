@@ -44,6 +44,27 @@ cp -r "$BACKUP"/.pi/agent/themes/. ~/.pi/agent/themes/
 
 # Linux-only desktop configs (skip on macOS)
 if [ "$(uname)" = "Linux" ]; then
+    # Restore the launcher symlinks and rebuild the SDK for this machine.
+    if [ -d "$BACKUP/.omp/agent/tern-auth" ]; then
+        auth="$HOME/.omp/agent/tern-auth"
+        mkdir -p "$auth" && chmod 700 "$auth" &&
+            cp -RP "$BACKUP/.omp/agent/tern-auth/." "$auth/" &&
+            chmod u+x "$auth/askpass" "$auth/bin/ssh" || exit 1
+
+        if command -v tern >/dev/null 2>&1; then
+            if command -v uv >/dev/null 2>&1; then
+                uv venv --allow-existing --python /usr/bin/python3 "$auth/.venv" &&
+                    uv pip install --python "$auth/.venv/bin/python3" --require-hashes -r "$auth/requirements.txt" || exit 1
+            else
+                /usr/bin/python3 -m venv "$auth/.venv" &&
+                    "$auth/.venv/bin/python3" -m pip install --require-hashes -r "$auth/requirements.txt" || exit 1
+            fi
+            tern plugin link "$auth" || exit 1
+        else
+            echo "note: OMP Credentials restored; install Tern and rerun restore_config.sh to activate it" >&2
+        fi
+    fi
+
     # configs only take effect if the programs are installed
     for pkg in hyprland waybar wofi dunst sddm swaybg; do
         command -v "$pkg" >/dev/null 2>&1 || echo "note: '$pkg' not installed; its config was restored but won't do anything until you install it"

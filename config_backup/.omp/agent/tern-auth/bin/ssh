@@ -1,0 +1,135 @@
+#!/usr/bin/python3 -I
+"""OMP-only OpenSSH launcher. Keep shell streams independent of authentication."""
+
+import getopt
+import json
+import os
+from pathlib import Path
+import re
+import select
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT))
+from bridge import LIMIT, ask
+
+
+def execute(args):
+    os.execv("/usr/bin/ssh", ["ssh", *args])
+
+
+def run_command(master, control, flags, host, command):
+    ready = master.stdout.readline(256)
+    if not ready:
+        # Preserve OpenSSH's exit status (notably 255 on failed login).
+        return master.wait() or 1
+    if not re.fullmatch(rb"/tmp/omp-auth-[a-z0-9_]+\n", ready):
+        sys.exit("Cannot start Tern authentication: unexpected output from the SSH login shell.")
+    folder = ready.decode().strip()
+    helper = folder + "/askpass"
+    # Only interpolate the checked temporary directory into the remote setup.
+    setup = (f'export PATH={folder}:"$PATH" SUDO_ASKPASS={helper} GIT_ASKPASS={helper} '
+             f'SSH_ASKPASS={helper} SSH_ASKPASS_REQUIRE=force; ')
+    # Fail closed if the master went away. Never start a second login or
+    # interpret the command's stdin as the authentication protocol.
+    argv = ["/usr/bin/ssh", "-F", "/dev/null", "-S", control, "-o", "ProxyCommand=/usr/bin/false",
+            *flags, "--", host, setup + (command or 'exec "${SHELL:-/bin/sh}"')]
+    child = subprocess.Popen(argv)
+    try:
+        with os.fdopen(os.pidfd_open(child.pid), "rb", buffering=0) as done:
+            while done not in select.select([done, master.stdout], [], [])[0]:
+                packet = master.stdout.readline(LIMIT + 1)
+                if not packet.endswith(b"\n"):
+                    sys.exit("Lost Tern authentication channel.")
+                try:
+                    req = json.loads(packet)
+                except (ValueError, RecursionError):
+                    sys.exit("Invalid remote authentication request.")
+                if (not isinstance(req, dict) or
+                        req.get("kind") not in ("approve", "sudo", "ssh", "confirm", "notice", "git") or
+                        not all(isinstance(v, str) for v in req.values())):
+                    sys.exit("Unsupported remote authentication request.")
+                answer = ask(req, remote=os.environ["OMP_AUTH_DEST"], watch=[done, master.stdout])
+                master.stdin.write((answer or b"") + b"\n")
+                master.stdin.flush()
+        return child.wait()
+    finally:
+        if child.poll() is None:
+            child.terminate()
+
+
+def forward(opts, host, command):
+    # A private ControlMaster carries two session channels: askpass and the
+    # command. No -R listener, server forwarding permission or PTY scraping.
+    flags, options = [], []
+    for key, value in opts:
+        if key in ("-t", "-T", "-n", "-q", "-A", "-a", "-X", "-x", "-Y"):
+            flags.append(key)
+        if key not in ("-t", "-T", "-n"):
+            options.append(key)
+            if value:
+                options.append(value)
+    if not command and os.isatty(0) and not set(flags).intersection(("-t", "-T")):
+        flags.append("-t")
+    launch = shlex.join(["/usr/bin/python3", "-I", "-c", (ROOT / "remote.py").read_text(),
+                         (ROOT / "askpass").read_text()])
+    with tempfile.TemporaryDirectory(prefix="omp-ssh-", dir="/tmp") as folder:
+        control = folder + "/master"
+        argv = ["/usr/bin/ssh", "-T", "-M", "-S", control, "-o", "ControlPersist=no",
+                "-o", "StdinNull=no", *options, "--", host, launch]
+        with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as master:
+            try:
+                return run_command(master, control, flags, host, command)
+            finally:
+                master.stdin.close()
+                try:
+                    master.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    master.kill()
+
+
+def main():
+    os.environ.update(SSH_ASKPASS=str(ROOT / "askpass"), SSH_ASKPASS_REQUIRE="force")
+    args = sys.argv[1:]
+    tool = Path(sys.argv[0]).name
+    if tool in ("ssh-keygen", "ssh-add", "scp", "sftp"):
+        os.execv("/usr/bin/" + tool, [tool, *args])
+    try:
+        opts, rest = getopt.getopt(args, "46AaCfGgKkMNnqsTtVvXxYyZB:b:c:D:E:e:F:I:i:J:L:l:m:O:o:P:p:Q:R:S:W:w:")
+    except getopt.GetoptError:
+        execute(args)  # OpenSSH owns diagnostics and new flags.
+    if not rest:
+        execute(args)
+    host, *words = rest
+    if words and words[0] == "--":
+        words.pop(0)
+    options = args[:len(args)-len(rest)]
+    if options and options[-1] == "--":
+        options.pop()
+    port = next((v for k, v in opts if k == "-p"), None)
+    os.environ["OMP_AUTH_DEST"] = host + (":" + port if port else "")
+    # OMP's ssh:// file transport adds this pair even when the user didn't
+    # select batch mode. Preserve its own ControlMaster and transfer protocol.
+    batch = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new"]
+    if any(options[i:i+4] == batch for i in range(len(options))) and Path(f"/proc/{os.getppid()}/exe").resolve().name == "omp":
+        execute(["-o", "BatchMode=no", "-o", "StrictHostKeyChecking=ask", *args])
+    # Subsystems, proxies, file transports, connection management and explicit
+    # noninteractive sessions must keep their original server-side command.
+    if (any(k in ("-G", "-N", "-O", "-s", "-W", "-Q", "-V", "-f", "-M", "-S") or
+            (k == "-o" and v.lower().replace(" ", "=") == "batchmode=yes") for k, v in opts)
+            or (words and words[0].startswith(("-", "git-upload-", "git-receive-", "scp ", "rsync ")))):
+        execute(args)
+    return forward(opts, host, " ".join(words))
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    try:
+        sys.exit(main())
+    except (OSError, KeyboardInterrupt):
+        sys.exit("Tern SSH authentication unavailable or cancelled.")
